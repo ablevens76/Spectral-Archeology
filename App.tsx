@@ -64,7 +64,7 @@ const INITIAL_LAYERS: LayerConfig[] = [
     param7: 0.0, param7Label: 'DECIMATE',
     param8: 0.0, param8Label: 'NOISE',
     quantization: {
-        table: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+        table: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
         preset: 'FLAT'
     }
   }
@@ -81,7 +81,8 @@ export default function App() {
     playlist: [],
     analysis: { spectralEntropy: 0, rhythmStability: 0, transientDensity: 0 },
     loopRegion: { start: 0, end: 0, active: false },
-    visualizerMode: VisualizerMode.OSCILLOSCOPE
+    visualizerMode: VisualizerMode.OSCILLOSCOPE,
+    isBitMasking: false
   });
 
   const [isDragging, setIsDragging] = useState(false);
@@ -255,6 +256,18 @@ export default function App() {
     }
   };
 
+  // --- Bit Painting Handler ---
+  const handlePaintBitMask = (table: number[]) => {
+      const textureLayer = layers.find(l => l.id === LayerType.TEXTURE);
+      if(textureLayer) {
+          const updatedLayer = {
+              ...textureLayer,
+              quantization: { ...textureLayer.quantization!, table }
+          };
+          handleLayerUpdate(updatedLayer);
+      }
+  };
+
   // --- Rendering ---
   if (!state.isLoaded) {
     return (
@@ -294,6 +307,7 @@ export default function App() {
   }
 
   const currentTrack = state.playlist.find(t => t.id === state.currentTrackId);
+  const textureLayer = layers.find(l => l.id === LayerType.TEXTURE);
 
   return (
     <div 
@@ -363,6 +377,17 @@ export default function App() {
                 isPlaying={state.isPlaying} 
                 mode={state.visualizerMode}
                 onToggleMode={() => setState(prev => ({ ...prev, visualizerMode: prev.visualizerMode === VisualizerMode.OSCILLOSCOPE ? VisualizerMode.SPECTRUM : VisualizerMode.OSCILLOSCOPE }))}
+                isBitMasking={state.isBitMasking}
+                onToggleBitMask={() => {
+                    // Force spectrum mode if engaging bitmask
+                    if(!state.isBitMasking) {
+                        setState(prev => ({ ...prev, isBitMasking: true, visualizerMode: VisualizerMode.SPECTRUM }));
+                    } else {
+                        setState(prev => ({ ...prev, isBitMasking: false }));
+                    }
+                }}
+                onPaintBitMask={handlePaintBitMask}
+                currentBitMask={textureLayer?.quantization?.table}
               />
               <Scrubber 
                 duration={state.duration} 

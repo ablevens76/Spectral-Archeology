@@ -25,6 +25,7 @@ function makeBitCrushCurve(amount: number): Float32Array {
     const curve = new Float32Array(65536);
     // amount 0-1. Steps: High (16bit) to Low (2bit)
     // Map amount 0->1 to Steps 65536->4
+    // Note: amount is "Crush Amount". 0 = Clean, 1 = Destroyed.
     if (amount < 0.01) {
         for (let i = 0; i < 65536; i++) {
              curve[i] = (i * 2) / 65536 - 1;
@@ -77,9 +78,6 @@ class AudioEngine {
   private loopStart: number = 0;
   private loopEnd: number = 0;
   private isLooping: boolean = false;
-
-  // Cache for Convolver buffer to avoid re-generating on every frame
-  private ambientImpulseCache: AudioBuffer | null = null;
 
   constructor() {
     // Initial setup happens on first user interaction
@@ -165,26 +163,71 @@ class AudioEngine {
         nodes = { ...nodes, filter, postFilter, shaper, master };
 
     } else if (type === LayerType.TEXTURE) {
-        // Chain: Input -> HighPass -> HighShelf -> WaveShaper(BitCrush) -> Master
+        // Chain: Input -> HPF -> HS -> [MultiBand Splitter] -> 3x Shapers -> Sum -> Master
+        // This allows frequency-dependent bit crushing (Perceptual Bit Allocation)
+        
+        // Pre-processing Filters (Spectral Control)
         const filter = ctx.createBiquadFilter(); // HighPass
         filter.type = 'highpass';
         const postFilter = ctx.createBiquadFilter(); // HighShelf
         postFilter.type = 'highshelf';
+
+        // Multiband Splitter
+        // 1. Low Band (< 800Hz)
+        const lowBandFilter = ctx.createBiquadFilter();
+        lowBandFilter.type = 'lowpass';
+        lowBandFilter.frequency.value = 800;
         
-        const shaper = ctx.createWaveShaper();
-        shaper.oversample = 'none'; // Aliasing desired for texture
-        
+        // 2. Mid Band (800Hz - 4000Hz)
+        const midBandFilter = ctx.createBiquadFilter();
+        midBandFilter.type = 'bandpass';
+        midBandFilter.frequency.value = 2400;
+        midBandFilter.Q.value = 0.7;
+
+        // 3. High Band (> 4000Hz)
+        const highBandFilter = ctx.createBiquadFilter();
+        highBandFilter.type = 'highpass';
+        highBandFilter.frequency.value = 4000;
+
+        // Shapers per band
+        const lowShaper = ctx.createWaveShaper();
+        lowShaper.oversample = 'none';
+        const midShaper = ctx.createWaveShaper();
+        midShaper.oversample = 'none';
+        const highShaper = ctx.createWaveShaper();
+        highShaper.oversample = 'none';
+
         const master = ctx.createGain();
 
+        // Connections
         input.connect(filter);
         filter.connect(postFilter);
-        postFilter.connect(shaper);
-        shaper.connect(master);
+
+        // Split
+        postFilter.connect(lowBandFilter);
+        postFilter.connect(midBandFilter);
+        postFilter.connect(highBandFilter);
+
+        // Process
+        lowBandFilter.connect(lowShaper);
+        midBandFilter.connect(midShaper);
+        highBandFilter.connect(highShaper);
+
+        // Sum
+        lowShaper.connect(master);
+        midShaper.connect(master);
+        highShaper.connect(master);
+
         master.connect(destination);
 
         if (ctx instanceof AudioContext) master.connect(analyser);
 
-        nodes = { ...nodes, filter, postFilter, shaper, master };
+        nodes = { 
+            ...nodes, 
+            filter, postFilter, 
+            lowShaper, midShaper, highShaper,
+            master 
+        };
     }
 
     return nodes;
@@ -350,43 +393,22 @@ class AudioEngine {
     params: {gain: number, p1: number, p2: number, p3: number, p4: number, p5: number, p6: number, p7: number, p8: number, qTable?: number[]},
     ctx: BaseAudioContext
   ) {
-    const { gain, p1, p2, p3, p4, p5, p6, p7, p8 } = params;
+    const { gain, p1, p2, p3, p4, p5, p6, p7, p8, qTable } = params;
     
     // Common Output Gain
     if (nodes.master) nodes.master.gain.setTargetAtTime(gain, t, 0.05);
 
     if (type === LayerType.AMBIENT) {
         // SPECTRAL
-        // P1: Drive
         nodes.preGain.gain.setTargetAtTime(1.0 + p1 * 2.0, t, 0.1);
-        // P2: Masking Freq (LPF)
         nodes.filter.frequency.setTargetAtTime(200 + (p2 * 2000), t, 0.1);
-        // P3: Warmth Freq (Lowshelf)
         nodes.postFilter.frequency.setTargetAtTime(100 + (p3 * 300), t, 0.1);
-        // P4: Warmth Gain
         nodes.postFilter.gain.setTargetAtTime((p4 - 0.5) * 20, t, 0.1);
 
         // CODEC ARTIFACTS
-        // P5: Smear Amount (Wet Gain)
         nodes.wetGain.gain.setTargetAtTime(p5, t, 0.1);
-        // Dry mix inverse to maintain somewhat constant volume, but allow full wet
         nodes.dryGain.gain.setTargetAtTime(1.0 - (p5 * 0.5), t, 0.1);
         
-        // P6: Smear Decay / Pre-Delay simulation (Re-generate impulse)
-        // This is expensive, so we might throttle or only do it on drastic change.
-        // For now, we do a simple check or just update if it's the realtime context.
-        // Ideally, Convolver buffer shouldn't be replaced every frame.
-        // We'll skip buffer regeneration in this rapid loop and assume a static buffer for P6/P7 for now
-        // OR we generate it once on layer setup and P6/P7 control parameters of the node if possible? No.
-        // Standard WebAudio Convolver needs new buffer.
-        // IMPLEMENTATION NOTE: Real-time impulse generation is CPU heavy. 
-        // We will generate the impulse ONLY if we are in the offline context (export) or if explicitly triggered.
-        // For realtime knob tweaking, we might accept some lag.
-        // Actually, let's map P6 to something else cheaply or check if value changed significantly?
-        // For this demo, we'll generate it if it's not set, but avoid thrashing.
-        
-        // Workaround: Only set buffer if we don't have one, or just use P5 for mix. 
-        // Let's generate a default one and leave P6/P7 as placeholders/modifiers for future.
         if (!nodes.convolver.buffer) {
              nodes.convolver.buffer = makeSmearImpulse(ctx, 0.5, 5, 1);
         }
@@ -394,51 +416,54 @@ class AudioEngine {
     } 
     else if (type === LayerType.TRANSIENT) {
         // SPECTRAL
-        // P1: Sharpness (Q)
         nodes.filter.Q.setTargetAtTime(0.1 + (p1 * 20), t, 0.1);
-        // P2: Center Freq
         nodes.filter.frequency.setTargetAtTime(200 + (p2 * 4000), t, 0.1); 
-        // P3: Presence Gain
         nodes.postFilter.gain.setTargetAtTime((p3 - 0.5) * 40, t, 0.1);
-        // P4: Presence Freq
-        nodes.postFilter.frequency.setTargetAtTime(1000 + (p3 * 2000), t, 0.1); // Linked to P3 visually
+        nodes.postFilter.frequency.setTargetAtTime(1000 + (p3 * 2000), t, 0.1);
 
         // CODEC ARTIFACTS
-        // P5: Gating Threshold (Sparsity)
-        // This requires generating a WaveShaper curve.
-        // We can cache curves or generate on fly. 65k float array generation is fast enough for 60fps? Maybe.
-        // Let's optimize: only set curve if changed?
-        // For robustness in this snippet, we generate.
-        if (!nodes.shaper.curve || Math.random() > 0.9) { // throttling hack or check state
+        if (!nodes.shaper.curve || Math.random() > 0.9) { 
              nodes.shaper.curve = makeGateCurve(p5);
         }
-        
-        // P6: Knee / Hardness? (Maybe modify curve logic later)
-
     } 
     else if (type === LayerType.TEXTURE) {
         // SPECTRAL
-        // P1: Cutoff
         nodes.filter.frequency.setTargetAtTime(500 + (p1 * 10000), t, 0.1);
-        // P2: Resonance
         nodes.filter.Q.setTargetAtTime(p2 * 15, t, 0.1);
-        // P3: Grit Gain
         nodes.postFilter.gain.setTargetAtTime((p3 - 0.5) * 30, t, 0.1);
         
-        // CODEC ARTIFACTS
-        // P5: Bit Crush Depth
-        // P6: Dither?
-        
-        // Only update curve occasionally/if needed to prevent garbage collection pauses
-        if (!nodes.shaper.curve || Math.random() > 0.9) {
-            nodes.shaper.curve = makeBitCrushCurve(p5);
+        // CODEC ARTIFACTS - MULTIBAND BIT ALLOCATION
+        // We map the 8-band qTable to our 3-band splitter
+        // Bands 0-2 -> Low, 3-5 -> Mid, 6-7 -> High
+        let lowCrush = p5; // Default to knob
+        let midCrush = p5;
+        let highCrush = p5;
+
+        if (qTable && qTable.length === 8) {
+            // qTable values are 0.0 (Low Quality/HighCrush) to 1.0 (High Quality/Clean)
+            // or 0.0 (Small Step) to 1.0 (Large Step)?
+            // The prompt says "Paint to allocate bit budgets". 
+            // Usually High Bar = High Budget = High Quality = Low Crush.
+            // So crushAmount = 1.0 - quality.
+            
+            const avg = (arr: number[]) => arr.reduce((a,b)=>a+b,0) / arr.length;
+            
+            lowCrush = 1.0 - avg(qTable.slice(0, 3));
+            midCrush = 1.0 - avg(qTable.slice(3, 6));
+            highCrush = 1.0 - avg(qTable.slice(6, 8));
+        }
+
+        // Only update curve occasionally to prevent GC/glitch
+        if (!nodes.lowShaper.curve || Math.random() > 0.9) {
+            nodes.lowShaper.curve = makeBitCrushCurve(lowCrush);
+            nodes.midShaper.curve = makeBitCrushCurve(midCrush);
+            nodes.highShaper.curve = makeBitCrushCurve(highCrush);
         }
     }
   }
 
   updateLayer(type: LayerType, gain: number, p1: number, p2: number, p3: number, p4: number, table?: number[], p5: number = 0, p6: number = 0, p7: number = 0, p8: number = 0) {
     if (!this.layers || !this.ctx) return;
-    // Note: we pass the new params into the helper
     this.applyParamsToLayerNodes(
         this.layers[type], 
         type, 
@@ -483,7 +508,7 @@ class AudioEngine {
     // Ensure buffers/curves are generated for offline export
     ambientNodes.convolver.buffer = makeSmearImpulse(offlineCtx, 0.5, 5, 1);
     transientNodes.shaper.curve = makeGateCurve(getParams(LayerType.TRANSIENT).p5);
-    textureNodes.shaper.curve = makeBitCrushCurve(getParams(LayerType.TEXTURE).p5);
+    // Texture curves handled inside applyParams logic for multi-band
 
     source.start(0);
     const renderedBuffer = await offlineCtx.startRendering();

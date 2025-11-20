@@ -78,4 +78,5 @@ export interface AudioState {
   analysis: AudioAnalysis;
   loopRegion: LoopRegion;
   visualizerMode: VisualizerMode;
+  isBitMasking: boolean; // Novel: Painting mode for bit allocation
 }

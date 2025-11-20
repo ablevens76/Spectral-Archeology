@@ -1,5 +1,5 @@
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { audioEngine } from '../services/audioEngine';
 import { LayerType, VisualizerMode } from '../types';
 
@@ -7,11 +7,60 @@ interface VisualizerProps {
     isPlaying: boolean;
     mode: VisualizerMode;
     onToggleMode: () => void;
+    isBitMasking: boolean;
+    onToggleBitMask: () => void;
+    onPaintBitMask: (table: number[]) => void;
+    currentBitMask: number[] | undefined;
 }
 
-export const Visualizer: React.FC<VisualizerProps> = ({ isPlaying, mode, onToggleMode }) => {
+export const Visualizer: React.FC<VisualizerProps> = ({ 
+    isPlaying, 
+    mode, 
+    onToggleMode,
+    isBitMasking,
+    onToggleBitMask,
+    onPaintBitMask,
+    currentBitMask
+}) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rAF = useRef<number>();
+  const [isPainting, setIsPainting] = useState(false);
+
+  // Painting Logic
+  const handlePaint = (e: React.MouseEvent) => {
+      if (!isBitMasking || !canvasRef.current || !currentBitMask) return;
+      
+      const rect = canvasRef.current.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      
+      // Map X to 0-7 (8 bands)
+      const bandIndex = Math.floor((x / rect.width) * 8);
+      // Map Y to 0.0-1.0 (Value)
+      const value = 1.0 - Math.max(0, Math.min(1, y / rect.height));
+      
+      if (bandIndex >= 0 && bandIndex < 8) {
+          const newTable = [...currentBitMask];
+          newTable[bandIndex] = value;
+          onPaintBitMask(newTable);
+      }
+  };
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+      if(isBitMasking) {
+          setIsPainting(true);
+          handlePaint(e);
+      }
+  }
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+      if(isBitMasking && isPainting) {
+          handlePaint(e);
+      }
+  }
+
+  const handleMouseUp = () => setIsPainting(false);
+
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -109,6 +158,40 @@ export const Visualizer: React.FC<VisualizerProps> = ({ isPlaying, mode, onToggl
           ctx.globalCompositeOperation = 'source-over';
       }
 
+      // BIT MASK OVERLAY
+      if (isBitMasking && currentBitMask) {
+          ctx.strokeStyle = '#4ade80'; // Green Neon
+          ctx.lineWidth = 2;
+          ctx.shadowBlur = 10;
+          ctx.shadowColor = '#4ade80';
+          ctx.beginPath();
+          
+          const step = width / 8;
+          
+          for(let i=0; i<8; i++) {
+              const val = currentBitMask[i]; // 0-1
+              const y = height - (val * height);
+              const x = i * step;
+              
+              // Draw as step chart
+              if (i===0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+              ctx.lineTo(x + step, y);
+          }
+          ctx.stroke();
+          
+          // Draw grid lines for bands
+          ctx.strokeStyle = 'rgba(74, 222, 128, 0.2)';
+          ctx.lineWidth = 1;
+          ctx.shadowBlur = 0;
+          for(let i=1; i<8; i++) {
+              ctx.beginPath();
+              ctx.moveTo(i * step, 0);
+              ctx.lineTo(i * step, height);
+              ctx.stroke();
+          }
+      }
+
       // CRT Scanline Overlay
       ctx.fillStyle = "rgba(0,0,0,0.1)";
       for(let i=0; i<height; i+=4) {
@@ -123,34 +206,47 @@ export const Visualizer: React.FC<VisualizerProps> = ({ isPlaying, mode, onToggl
     return () => {
       if (rAF.current) cancelAnimationFrame(rAF.current);
     };
-  }, [isPlaying, mode]);
+  }, [isPlaying, mode, isBitMasking, currentBitMask]);
 
   return (
     <div className="w-full h-64 bg-black rounded-xl border-4 border-gray-800 overflow-hidden relative shadow-[inset_0_0_40px_rgba(0,0,0,0.8)] group">
        
        {/* Header UI */}
-       <div className="absolute top-0 left-0 right-0 h-10 border-b border-gray-800 bg-black/50 flex justify-between items-center px-4 z-20">
-           <div className="text-[10px] text-emerald-900/80 font-mono tracking-[0.2em] font-bold">
+       <div className="absolute top-0 left-0 right-0 h-10 border-b border-gray-800 bg-black/50 flex justify-between items-center px-4 z-20 pointer-events-none">
+           <div className="text-[10px] text-emerald-900/80 font-mono tracking-[0.2em] font-bold pointer-events-auto">
               MODEL 1984-X // {mode}
            </div>
            
-           <button 
-             onClick={onToggleMode}
-             className="flex items-center gap-2 bg-gray-900 border border-gray-700 rounded px-2 py-1 hover:border-emerald-500 transition-colors group/btn"
-           >
-               <div className={`w-2 h-2 rounded-full ${mode === VisualizerMode.OSCILLOSCOPE ? 'bg-emerald-500' : 'bg-gray-600'}`}></div>
-               <span className="text-[9px] font-mono text-gray-400 group-hover/btn:text-white">SCOPE</span>
-               <div className="w-px h-3 bg-gray-700 mx-1"></div>
-               <div className={`w-2 h-2 rounded-full ${mode === VisualizerMode.SPECTRUM ? 'bg-emerald-500' : 'bg-gray-600'}`}></div>
-               <span className="text-[9px] font-mono text-gray-400 group-hover/btn:text-white">FFT</span>
-           </button>
+           <div className="flex gap-2 pointer-events-auto">
+                <button 
+                    onClick={onToggleBitMask}
+                    className={`flex items-center gap-2 border rounded px-2 py-1 transition-all group/btn ${isBitMasking ? 'bg-emerald-900/50 border-emerald-500 text-emerald-400 animate-pulse' : 'bg-gray-900 border-gray-700 text-gray-400 hover:border-emerald-500'}`}
+                >
+                   <span className="text-[9px] font-mono">BIT MASK PAINTER</span>
+                </button>
+
+               <button 
+                 onClick={onToggleMode}
+                 className="flex items-center gap-2 bg-gray-900 border border-gray-700 rounded px-2 py-1 hover:border-emerald-500 transition-colors group/btn"
+               >
+                   <div className={`w-2 h-2 rounded-full ${mode === VisualizerMode.OSCILLOSCOPE ? 'bg-emerald-500' : 'bg-gray-600'}`}></div>
+                   <span className="text-[9px] font-mono text-gray-400 group-hover/btn:text-white">SCOPE</span>
+                   <div className="w-px h-3 bg-gray-700 mx-1"></div>
+                   <div className={`w-2 h-2 rounded-full ${mode === VisualizerMode.SPECTRUM ? 'bg-emerald-500' : 'bg-gray-600'}`}></div>
+                   <span className="text-[9px] font-mono text-gray-400 group-hover/btn:text-white">FFT</span>
+               </button>
+           </div>
        </div>
 
        <canvas 
         ref={canvasRef} 
         width={1024} 
         height={300} 
-        className="w-full h-full opacity-90 filter blur-[0.5px] contrast-125 mt-2"
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+        className={`w-full h-full opacity-90 filter blur-[0.5px] contrast-125 mt-2 transition-cursor ${isBitMasking ? 'cursor-crosshair' : 'cursor-default'}`}
       />
       
       {/* Grid overlay */}

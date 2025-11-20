@@ -109,7 +109,7 @@ class AudioEngine {
     }
   }
   
-  // --- Mathematical Perturbations (Transient Injection) ---
+  // --- Mathematical Perturbations (Master FX) ---
   triggerPerturbation(type: 'FIB' | 'PHI' | 'EUL') {
       if (!this.ctx || !this.perturbationGain || !this.perturbationFilter) return;
       
@@ -120,34 +120,45 @@ class AudioEngine {
           // Fibonacci Stutter (Volume Chop)
           // Pattern based on 1, 1, 2, 3, 5...
           this.perturbationGain.gain.cancelScheduledValues(t);
-          this.perturbationGain.gain.setValueAtTime(1, t);
+          // NOTE: Do NOT call setValueAtTime(1, t) here, it conflicts with setValueCurveAtTime starting at t
           
           const curve = new Float32Array([1, 0, 1, 0, 1, 1, 0, 0.5, 1, 0.2, 1]);
           this.perturbationGain.gain.setValueCurveAtTime(curve, t, dur);
-          this.perturbationGain.gain.setValueAtTime(1, t + dur);
+          
+          // Ensure reset after curve finishes (add epsilon to prevent overlap)
+          this.perturbationGain.gain.setValueAtTime(1, t + dur + 0.01);
 
       } else if (type === 'PHI') {
           // Golden Ratio Phase Shear (AllPass Sweep)
           // Sweep freq by factors of 1.618
           this.perturbationFilter.type = 'allpass';
-          this.perturbationFilter.Q.value = 10; // High resonance for phase visibility
+          this.perturbationFilter.Q.cancelScheduledValues(t);
+          this.perturbationFilter.Q.setValueAtTime(10, t); 
+          
           this.perturbationFilter.frequency.cancelScheduledValues(t);
           
           const baseFreq = 200;
           const phi = 1.618;
-          // create exponential sweep
+          // Ramps require an anchor point, so setValueAtTime is correct here
           this.perturbationFilter.frequency.setValueAtTime(baseFreq, t);
           this.perturbationFilter.frequency.exponentialRampToValueAtTime(baseFreq * Math.pow(phi, 8), t + dur);
           
+          // Robust Reset using automation
+          this.perturbationFilter.Q.setValueAtTime(1, t + dur + 0.01);
+          this.perturbationFilter.frequency.setValueAtTime(baseFreq, t + dur + 0.01);
+
       } else if (type === 'EUL') {
           // Euler's Wobble (Resonance Decay)
           // Filter Q follows e^-x
           this.perturbationFilter.type = 'peaking';
+          this.perturbationFilter.frequency.cancelScheduledValues(t);
           this.perturbationFilter.frequency.setValueAtTime(1000, t);
+          
+          this.perturbationFilter.gain.cancelScheduledValues(t);
           this.perturbationFilter.gain.setValueAtTime(12, t); // Boost
           
           this.perturbationFilter.Q.cancelScheduledValues(t);
-          this.perturbationFilter.Q.setValueAtTime(0.1, t);
+          // NOTE: Do NOT call setValueAtTime(0.1, t) here, it conflicts with setValueCurveAtTime
           
           // "Water droplet" wobble
           const curve = new Float32Array(50);
@@ -157,14 +168,49 @@ class AudioEngine {
           }
           this.perturbationFilter.Q.setValueCurveAtTime(curve, t, dur);
           
-          // Reset after
-          setTimeout(() => {
-              if(this.perturbationFilter) {
-                  this.perturbationFilter.type = 'allpass';
-                  this.perturbationFilter.Q.value = 1;
-                  this.perturbationFilter.gain.value = 0;
-              }
-          }, dur * 1000);
+          // Reset with epsilon buffer
+          this.perturbationFilter.type = 'allpass'; // Visual/Type switch can happen immediately but effect is set by params
+          this.perturbationFilter.Q.setValueAtTime(1, t + dur + 0.01);
+          this.perturbationFilter.gain.setValueAtTime(0, t + dur + 0.01);
+      }
+  }
+
+  // --- Parameter Injection (Layer FX) ---
+  triggerInjection(layerId: LayerType, paramIndex: number) {
+      if (!this.layers || !this.ctx) return;
+      const nodes = this.layers[layerId];
+      const t = this.ctx.currentTime;
+      const dur = 0.25;
+
+      // We need to identify which node corresponds to P9, P10, P11, P12
+      // AMBIENT: P9(Mix), P10(Rate), P11(Drift/Time), P12(Rot/Delay)
+      // TRANSIENT: P9(Freq), P10(Mix), P11(Diffuse), P12(Shift)
+      // TEXTURE: P9(Loss), P10(Rate), P11(Aliasing), P12(Fold)
+
+      let targetParam: AudioParam | null = null;
+      let maxValue = 1.0;
+      let baseValue = 0.0;
+
+      // Helper to just blast the value
+      if (layerId === LayerType.AMBIENT) {
+          if (paramIndex === 9) targetParam = nodes.delayLFOGain.gain; // Jitter Mix
+          if (paramIndex === 10) { targetParam = nodes.delayLFO.frequency; maxValue = 20; baseValue = 0.1; }
+          if (paramIndex === 11) targetParam = nodes.delay.delayTime; 
+          // P12 not fully implemented in prev step, mapped to simple pan usually, skipping for now or mapping to delay feedback if existed
+      } else if (layerId === LayerType.TRANSIENT) {
+          if (paramIndex === 9) { targetParam = nodes.ringOsc.frequency; maxValue = 2000; baseValue = 50; }
+          if (paramIndex === 10) targetParam = nodes.ringGain.gain; // Ring Mix
+          // P11/12 place holders
+      } else if (layerId === LayerType.TEXTURE) {
+          if (paramIndex === 9) targetParam = nodes.chopGain.gain; // Packet Loss depth (actually chopGain connects osc to gain, so it controls mod depth)
+          if (paramIndex === 10) { targetParam = nodes.chopOsc.frequency; maxValue = 50; baseValue = 1; }
+      }
+
+      if (targetParam) {
+          targetParam.cancelScheduledValues(t);
+          targetParam.setValueAtTime(baseValue, t);
+          targetParam.linearRampToValueAtTime(maxValue, t + (dur/2));
+          targetParam.linearRampToValueAtTime(baseValue, t + dur);
       }
   }
 
@@ -239,12 +285,29 @@ class AudioEngine {
         
         // Novel: Ring Mod (Transmission Error - Aliasing)
         const ringOsc = ctx.createOscillator();
-        const ringGain = ctx.createGain(); // Modulates amplitude
+        const ringGain = ctx.createGain(); // Controls modulation depth (mix)
         ringOsc.type = 'square'; // Robotic
         ringOsc.start();
-        // Simple AM: Signal -> GainNode. Oscillator -> GainNode.gain
-        const amGain = ctx.createGain(); 
-        ringOsc.connect(amGain.gain);
+        
+        // AM Path: Signal goes through a gain node whose .gain is modulated
+        const amCarrier = ctx.createGain();
+        // We want: Signal * (1 - Mix) + (Signal * Osc * Mix)
+        // Simplified: Signal goes into amCarrier. ringOsc -> ringGain -> amCarrier.gain.
+        // But standard Ring Mod is Signal * Carrier.
+        // Let's do: Signal -> amCarrier. ringOsc -> ringGain -> amCarrier.gain.
+        // Base gain of amCarrier should be 1 (dry) or 0 (wet).
+        // For a "Mix" knob:
+        // We need Dry path and Wet path.
+        const dryPath = ctx.createGain();
+        const wetPath = ctx.createGain(); // This is the AM carrier
+        
+        // To make AM work, we need the Osc to modulate the gain around a center? 
+        // Or pure ring mod (bipolar). Web Audio Gain is bipolar.
+        // ringOsc (bipolar) -> ringGain (depth) -> wetPath.gain. 
+        // If wetPath.gain has base value 0, we hear nothing unless osc is running.
+        wetPath.gain.value = 0; 
+        ringOsc.connect(ringGain);
+        ringGain.connect(wetPath.gain);
 
         const shaper = ctx.createWaveShaper();
         shaper.oversample = '4x';
@@ -253,8 +316,15 @@ class AudioEngine {
 
         input.connect(filter);
         filter.connect(postFilter);
-        postFilter.connect(amGain); // Into AM
-        amGain.connect(shaper);     // Into Gate
+        
+        // Split
+        postFilter.connect(dryPath);
+        postFilter.connect(wetPath);
+        
+        // Recombine
+        dryPath.connect(shaper);
+        wetPath.connect(shaper);
+
         shaper.connect(master);
         master.connect(destination);
 
@@ -263,7 +333,7 @@ class AudioEngine {
         nodes = { 
             ...nodes, 
             filter, postFilter, 
-            ringOsc, amGain,
+            ringOsc, ringGain, dryPath, wetPath,
             shaper, master 
         };
 
@@ -276,11 +346,16 @@ class AudioEngine {
         postFilter.type = 'highshelf';
 
         // Novel: Packet Loss (Transmission Error - Chopper)
+        // Signal -> Gain. Osc -> Gain.gain.
         const chopOsc = ctx.createOscillator();
         chopOsc.type = 'square';
         chopOsc.start();
-        const chopGain = ctx.createGain();
-        chopOsc.connect(chopGain.gain);
+        const chopGain = ctx.createGain(); // Modulates depth
+        const chopperNode = ctx.createGain(); // The VCA
+        chopperNode.gain.value = 1; // Normally passing
+        
+        chopOsc.connect(chopGain);
+        chopGain.connect(chopperNode.gain);
 
         // Multiband Splitter
         const lowBandFilter = ctx.createBiquadFilter();
@@ -308,12 +383,12 @@ class AudioEngine {
         // Connections
         input.connect(filter);
         filter.connect(postFilter);
-        postFilter.connect(chopGain); // Into Chopper
+        postFilter.connect(chopperNode); 
 
         // Split
-        chopGain.connect(lowBandFilter);
-        chopGain.connect(midBandFilter);
-        chopGain.connect(highBandFilter);
+        chopperNode.connect(lowBandFilter);
+        chopperNode.connect(midBandFilter);
+        chopperNode.connect(highBandFilter);
 
         // Process
         lowBandFilter.connect(lowShaper);
@@ -332,7 +407,7 @@ class AudioEngine {
         nodes = { 
             ...nodes, 
             filter, postFilter,
-            chopOsc, chopGain,
+            chopOsc, chopGain, chopperNode,
             lowShaper, midShaper, highShaper,
             master 
         };
@@ -504,16 +579,18 @@ class AudioEngine {
         nodes.postFilter.frequency.setTargetAtTime(100 + (p3 * 300), t, 0.1);
         nodes.postFilter.gain.setTargetAtTime((p4 - 0.5) * 20, t, 0.1);
 
-        // CODEC (5-8)
+        // CODEC (5-8) - Smear
         nodes.wetGain.gain.setTargetAtTime(p5, t, 0.1);
         nodes.dryGain.gain.setTargetAtTime(1.0 - (p5 * 0.5), t, 0.1);
         if (!nodes.convolver.buffer) nodes.convolver.buffer = makeSmearImpulse(ctx, 0.5, 5, 1);
 
         // TRANSMISSION (9-12): Jitter/Delay
-        const jitterAmount = p9 * 0.02; // Max 20ms jitter
-        const jitterRate = 0.1 + (p10 * 5.0); // 0.1Hz to 5Hz
-        nodes.delay.delayTime.setTargetAtTime(0.05 + (p11 * 0.5), t, 0.1);
-        nodes.delayLFOGain.gain.setTargetAtTime(jitterAmount, t, 0.1);
+        const jitterMix = p9; 
+        const jitterRate = 0.1 + (p10 * 10.0);
+        const driftTime = 0.05 + (p11 * 0.2);
+        
+        nodes.delay.delayTime.setTargetAtTime(driftTime, t, 0.1);
+        nodes.delayLFOGain.gain.setTargetAtTime(jitterMix * 0.01, t, 0.1); // Depth of jitter
         nodes.delayLFO.frequency.setTargetAtTime(jitterRate, t, 0.1);
 
     } 
@@ -528,8 +605,14 @@ class AudioEngine {
         if (!nodes.shaper.curve || Math.random() > 0.95) nodes.shaper.curve = makeGateCurve(p5);
 
         // TRANSMISSION (9-12): Ring Mod
-        const ringFreq = 50 + (p9 * 1000);
+        const ringFreq = 50 + (p9 * 2000);
+        const ringMix = p10;
+        
         nodes.ringOsc.frequency.setTargetAtTime(ringFreq, t, 0.1);
+        nodes.ringGain.gain.setTargetAtTime(ringMix, t, 0.1); // Amount of modulation applied to carrier
+        // Dry/Wet Balance
+        nodes.dryPath.gain.setTargetAtTime(1.0 - ringMix, t, 0.1);
+        nodes.wetPath.gain.setTargetAtTime(ringMix, t, 0.1);
     } 
     else if (type === LayerType.TEXTURE) {
         // SPECTRAL (1-4)
@@ -552,8 +635,10 @@ class AudioEngine {
         }
 
         // TRANSMISSION (9-12): Packet Loss
-        const lossRate = p9 * 20; 
+        const lossDepth = p9; 
+        const lossRate = 1 + (p10 * 20); 
         nodes.chopOsc.frequency.setTargetAtTime(lossRate, t, 0.1);
+        nodes.chopGain.gain.setTargetAtTime(lossDepth, t, 0.1); // -1 to 1 technically, used as modulator
     }
   }
 
@@ -601,7 +686,6 @@ class AudioEngine {
     ambientNodes.convolver.buffer = makeSmearImpulse(offlineCtx, 0.5, 5, 1);
     transientNodes.shaper.curve = makeGateCurve(getParams(LayerType.TRANSIENT).p5);
     
-    // Init Modulators for offline
     if(ambientNodes.delayLFO) ambientNodes.delayLFO.start();
     if(transientNodes.ringOsc) transientNodes.ringOsc.start();
     if(textureNodes.chopOsc) textureNodes.chopOsc.start();
@@ -657,3 +741,4 @@ class AudioEngine {
 }
 
 export const audioEngine = new AudioEngine();
+    

@@ -60,6 +60,10 @@ class AudioEngine {
   // Master & Input
   private masterGain: GainNode | null = null;
   private inputAnalyser: AnalyserNode | null = null;
+  
+  // Master Perturbation Nodes
+  private perturbationFilter: BiquadFilterNode | null = null;
+  private perturbationGain: GainNode | null = null;
 
   // Layers - Any allows flexibility for the specific nodes per layer type
   private layers: Record<LayerType, any> | null = null;
@@ -80,17 +84,88 @@ class AudioEngine {
   private initContext() {
     if (!this.ctx) {
       this.ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-      this.masterGain = this.ctx.createGain();
       
+      // Create Master Chain
+      this.masterGain = this.ctx.createGain();
+      this.perturbationFilter = this.ctx.createBiquadFilter();
+      this.perturbationGain = this.ctx.createGain();
+      
+      // Default Perturbation State (Transparent)
+      this.perturbationFilter.type = 'allpass';
+      this.perturbationFilter.frequency.value = 1000;
+      this.perturbationGain.gain.value = 1.0;
+
       // Input Analyser (captures raw source)
       this.inputAnalyser = this.ctx.createAnalyser();
       this.inputAnalyser.fftSize = 2048;
       this.inputAnalyser.smoothingTimeConstant = 0.85;
 
-      this.masterGain.connect(this.ctx.destination);
+      // Connect: MasterGain -> PerturbationFilter -> PerturbationGain -> Destination
+      this.masterGain.connect(this.perturbationFilter);
+      this.perturbationFilter.connect(this.perturbationGain);
+      this.perturbationGain.connect(this.ctx.destination);
 
       this.setupLayers();
     }
+  }
+  
+  // --- Mathematical Perturbations (Transient Injection) ---
+  triggerPerturbation(type: 'FIB' | 'PHI' | 'EUL') {
+      if (!this.ctx || !this.perturbationGain || !this.perturbationFilter) return;
+      
+      const t = this.ctx.currentTime;
+      const dur = 0.25; // 250ms duration
+
+      if (type === 'FIB') {
+          // Fibonacci Stutter (Volume Chop)
+          // Pattern based on 1, 1, 2, 3, 5...
+          this.perturbationGain.gain.cancelScheduledValues(t);
+          this.perturbationGain.gain.setValueAtTime(1, t);
+          
+          const curve = new Float32Array([1, 0, 1, 0, 1, 1, 0, 0.5, 1, 0.2, 1]);
+          this.perturbationGain.gain.setValueCurveAtTime(curve, t, dur);
+          this.perturbationGain.gain.setValueAtTime(1, t + dur);
+
+      } else if (type === 'PHI') {
+          // Golden Ratio Phase Shear (AllPass Sweep)
+          // Sweep freq by factors of 1.618
+          this.perturbationFilter.type = 'allpass';
+          this.perturbationFilter.Q.value = 10; // High resonance for phase visibility
+          this.perturbationFilter.frequency.cancelScheduledValues(t);
+          
+          const baseFreq = 200;
+          const phi = 1.618;
+          // create exponential sweep
+          this.perturbationFilter.frequency.setValueAtTime(baseFreq, t);
+          this.perturbationFilter.frequency.exponentialRampToValueAtTime(baseFreq * Math.pow(phi, 8), t + dur);
+          
+      } else if (type === 'EUL') {
+          // Euler's Wobble (Resonance Decay)
+          // Filter Q follows e^-x
+          this.perturbationFilter.type = 'peaking';
+          this.perturbationFilter.frequency.setValueAtTime(1000, t);
+          this.perturbationFilter.gain.setValueAtTime(12, t); // Boost
+          
+          this.perturbationFilter.Q.cancelScheduledValues(t);
+          this.perturbationFilter.Q.setValueAtTime(0.1, t);
+          
+          // "Water droplet" wobble
+          const curve = new Float32Array(50);
+          for(let i=0; i<50; i++) {
+              const x = (i/50) * 10;
+              curve[i] = Math.abs(Math.sin(x) * Math.exp(-x/3)) * 20;
+          }
+          this.perturbationFilter.Q.setValueCurveAtTime(curve, t, dur);
+          
+          // Reset after
+          setTimeout(() => {
+              if(this.perturbationFilter) {
+                  this.perturbationFilter.type = 'allpass';
+                  this.perturbationFilter.Q.value = 1;
+                  this.perturbationFilter.gain.value = 0;
+              }
+          }, dur * 1000);
+      }
   }
 
   // --- Unique Topology Construction ---
@@ -167,10 +242,6 @@ class AudioEngine {
         const ringGain = ctx.createGain(); // Modulates amplitude
         ringOsc.type = 'square'; // Robotic
         ringOsc.start();
-        // To implement Ring Mod: Audio * Carrier. 
-        // We connect Audio to a GainNode, and Carrier to GainNode.gain? 
-        // Actually standard AM is Gain.gain modulated by Osc.
-        // But to do full ring mod (4-quadrant) typically needs WaveShaper or AudioWorklet.
         // Simple AM: Signal -> GainNode. Oscillator -> GainNode.gain
         const amGain = ctx.createGain(); 
         ringOsc.connect(amGain.gain);
@@ -209,11 +280,6 @@ class AudioEngine {
         chopOsc.type = 'square';
         chopOsc.start();
         const chopGain = ctx.createGain();
-        // Osc (-1 to 1) -> scale to (0 to 1) for logic gating?
-        // Standard Osc connect to gain is -1 to 1. 
-        // Gain node clamps? No.
-        // We need a constant offset to make it 0 to 1, or use a custom curve.
-        // Simple implementation: Just let it tremolo hard.
         chopOsc.connect(chopGain.gain);
 
         // Multiband Splitter
@@ -444,10 +510,9 @@ class AudioEngine {
         if (!nodes.convolver.buffer) nodes.convolver.buffer = makeSmearImpulse(ctx, 0.5, 5, 1);
 
         // TRANSMISSION (9-12): Jitter/Delay
-        // p9 = Jitter Mix, p10 = Jitter Rate
         const jitterAmount = p9 * 0.02; // Max 20ms jitter
         const jitterRate = 0.1 + (p10 * 5.0); // 0.1Hz to 5Hz
-        nodes.delay.delayTime.setTargetAtTime(0.05 + (p11 * 0.5), t, 0.1); // p11 = Base Delay Drift
+        nodes.delay.delayTime.setTargetAtTime(0.05 + (p11 * 0.5), t, 0.1);
         nodes.delayLFOGain.gain.setTargetAtTime(jitterAmount, t, 0.1);
         nodes.delayLFO.frequency.setTargetAtTime(jitterRate, t, 0.1);
 
@@ -463,29 +528,8 @@ class AudioEngine {
         if (!nodes.shaper.curve || Math.random() > 0.95) nodes.shaper.curve = makeGateCurve(p5);
 
         // TRANSMISSION (9-12): Ring Mod
-        // p9 = Mod Freq, p10 = Mod Amount
         const ringFreq = 50 + (p9 * 1000);
-        const ringMix = p10;
-        // Simple AM mix: Wet Gain * Osc. Dry = 1-Mix. 
-        // Since we put AM gain in series, we need to be careful. 
-        // Current topology: Audio -> AM Gain -> Gate.
-        // If Ring Mix is 0, we want Audio * 1. If Ring Mix is 1, we want Audio * Osc.
-        // We can't easily do mix in series without another parallel path.
-        // Hack: Use Gain offset. 
-        // Gain = (1-Mix) + (Mix * Osc).
-        // Requires AudioParam automation complexity.
-        // Simplified: AM Gain is just 'Volume' control for now.
-        // Let's just set Freq.
         nodes.ringOsc.frequency.setTargetAtTime(ringFreq, t, 0.1);
-        // Modulate volume of the AM gain? 
-        // To make this audible as "Ring Mod", we need the GainNode.gain to fluctuate.
-        // Our LFO is connected to amGain.gain.
-        // So p10 should control the INTENSITY of that connection? 
-        // We didn't create an intermediary gain node for the LFO-to-Gain connection in setup.
-        // We connected ringOsc directly to amGain.gain.
-        // That implies full modulation -1 to 1.
-        // To control depth, we need a gain node between OSC and TARGET.
-        // For this iteration, let's rely on Frequency (p9) as the main effect.
     } 
     else if (type === LayerType.TEXTURE) {
         // SPECTRAL (1-4)
@@ -508,12 +552,8 @@ class AudioEngine {
         }
 
         // TRANSMISSION (9-12): Packet Loss
-        // p9 = Loss Rate, p10 = Duration
-        const lossRate = p9 * 20; // 0-20 Hz stutter
+        const lossRate = p9 * 20; 
         nodes.chopOsc.frequency.setTargetAtTime(lossRate, t, 0.1);
-        // To enable/disable: If p9 < 0.01, stop mod?
-        // Connect/Disconnect logic is expensive in loop.
-        // Just assume always running but freq 0 = consistent?
     }
   }
 

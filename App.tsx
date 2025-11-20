@@ -85,8 +85,18 @@ const INITIAL_LAYERS: LayerConfig[] = [
   }
 ];
 
+const NEUTRAL_LAYERS: LayerConfig[] = INITIAL_LAYERS.map(l => ({
+    ...l,
+    gain: 1.0,
+    // Reset distortions
+    param5: 0, param6: 0, param7: 0, param8: 0,
+    param9: 0, param10: 0, param11: 0, param12: 0,
+    // Neutral EQs
+    param1: 0.5, param2: 0.5, param3: 0.5, param4: 0.5
+}));
+
 export default function App() {
-  const [layers, setLayers] = useState<LayerConfig[]>(INITIAL_LAYERS);
+  const [layers, setLayers] = useState<LayerConfig[]>(NEUTRAL_LAYERS);
   const [state, setState] = useState<AudioState>({
     isPlaying: false,
     currentTime: 0,
@@ -176,6 +186,15 @@ export default function App() {
       setState(prev => ({ ...prev, loopRegion: { ...prev.loopRegion, active: false } }));
   };
 
+  const handleReset = () => {
+      setLayers(NEUTRAL_LAYERS);
+      NEUTRAL_LAYERS.forEach(l => handleLayerUpdate(l));
+  };
+
+  const handlePerturbation = (type: 'FIB' | 'PHI' | 'EUL') => {
+      audioEngine.triggerPerturbation(type);
+  };
+
   const handleExport = async () => {
     if (!state.currentTrackId || !audioEngine['audioBuffer']) return;
     
@@ -220,6 +239,8 @@ export default function App() {
         currentTrackId: newTrack.id,
         playlist: [...prev.playlist, newTrack]
       }));
+      // Reset on new load
+      handleReset();
     } catch (e) {
       console.error(e);
       alert("Failed to decode audio. Please use WAV/MP3/FLAC.");
@@ -240,6 +261,7 @@ export default function App() {
           isPlaying: false,
           loopRegion: { start: 0, end: 0, active: false } // Reset loop on track switch
       }));
+      handleReset();
   };
 
   const unloadTrack = (trackId: string) => {
@@ -450,6 +472,37 @@ export default function App() {
                     </button>
                     <span className="text-[9px] font-mono text-gray-500">RUN</span>
                  </div>
+
+                 <button 
+                    onClick={handleReset}
+                    className="ml-4 h-12 px-4 text-[9px] font-mono text-gray-500 border border-gray-800 hover:bg-gray-800 hover:text-white transition-colors rounded uppercase"
+                 >
+                    System<br/>Reset
+                 </button>
+              </div>
+
+              {/* Intervention Module */}
+              <div className="flex items-center gap-3 px-4 border-x border-gray-800">
+                 <span className="text-[9px] font-mono text-gray-600 vertical-rl rotate-180 tracking-widest">INTERVENTION</span>
+                 
+                 <button 
+                    onClick={() => handlePerturbation('FIB')}
+                    className="w-10 h-10 border border-gray-700 bg-gray-900 text-gray-400 text-[9px] font-bold font-mono hover:border-cyan-500 hover:text-cyan-500 active:scale-95 transition-all rounded-sm flex items-center justify-center shadow-[inset_0_0_5px_rgba(0,0,0,1)]"
+                 >
+                    FIB
+                 </button>
+                 <button 
+                    onClick={() => handlePerturbation('PHI')}
+                    className="w-10 h-10 border border-gray-700 bg-gray-900 text-gray-400 text-[9px] font-bold font-mono hover:border-purple-500 hover:text-purple-500 active:scale-95 transition-all rounded-sm flex items-center justify-center shadow-[inset_0_0_5px_rgba(0,0,0,1)]"
+                 >
+                    PHI
+                 </button>
+                 <button 
+                    onClick={() => handlePerturbation('EUL')}
+                    className="w-10 h-10 border border-gray-700 bg-gray-900 text-gray-400 text-[9px] font-bold font-mono hover:border-yellow-500 hover:text-yellow-500 active:scale-95 transition-all rounded-sm flex items-center justify-center shadow-[inset_0_0_5px_rgba(0,0,0,1)]"
+                 >
+                    EUL
+                 </button>
               </div>
 
               {/* Export Button */}

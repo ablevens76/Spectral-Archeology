@@ -1,0 +1,7 @@
+{
+  "name": "Spectral Archeology",
+  "description": "A 3-Layer Audio Decomposition Engine allowing forensic manipulation of Ambient, Transient, and Texture layers using codec-derived mathematics.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}

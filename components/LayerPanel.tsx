@@ -31,6 +31,10 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({ config, onUpdate }) => {
           param6: Math.random(),
           param7: Math.random(),
           param8: Math.random(),
+          param9: Math.random(), // Transmit Error
+          param10: Math.random(),
+          param11: Math.random(),
+          param12: Math.random(),
       });
   };
 
@@ -112,12 +116,29 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({ config, onUpdate }) => {
 
                     {/* Section 2: Codec Artifacts */}
                     <div>
-                        <div className="text-[9px] font-mono text-gray-600 mb-2 border-b border-gray-800 pb-1">CODEC ARTIFACTS (NOVEL)</div>
-                        <div className="grid grid-cols-4 gap-2">
-                            <Knob value={config.param5} onChange={(v) => handleChange('param5', v)} label={config.param5Label} color="#ffffff" size={48} />
-                            <Knob value={config.param6} onChange={(v) => handleChange('param6', v)} label={config.param6Label} color="#ffffff" size={48} />
-                            <Knob value={config.param7} onChange={(v) => handleChange('param7', v)} label={config.param7Label} color="#ffffff" size={48} />
-                            <Knob value={config.param8} onChange={(v) => handleChange('param8', v)} label={config.param8Label} color="#ffffff" size={48} />
+                        <div className="text-[9px] font-mono text-yellow-600 mb-2 border-b border-yellow-900/30 pb-1 flex justify-between items-center">
+                            <span>CODEC ARTIFACTS</span>
+                            <span className="text-[8px] bg-yellow-900 text-yellow-200 px-1 rounded">NOVEL</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-2 pt-2">
+                            <Knob isNovel={true} value={config.param5} onChange={(v) => handleChange('param5', v)} label={config.param5Label} color="#facc15" size={48} />
+                            <Knob isNovel={true} value={config.param6} onChange={(v) => handleChange('param6', v)} label={config.param6Label} color="#facc15" size={48} />
+                            <Knob isNovel={true} value={config.param7} onChange={(v) => handleChange('param7', v)} label={config.param7Label} color="#facc15" size={48} />
+                            <Knob isNovel={true} value={config.param8} onChange={(v) => handleChange('param8', v)} label={config.param8Label} color="#facc15" size={48} />
+                        </div>
+                    </div>
+
+                    {/* Section 3: Transmission Errors (NEW) */}
+                    <div>
+                        <div className="text-[9px] font-mono text-red-500 mb-2 border-b border-red-900/30 pb-1 flex justify-between items-center">
+                            <span>TRANSMISSION ERRORS</span>
+                            <span className="text-[8px] bg-red-900 text-red-200 px-1 rounded">STREAM</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-2 pt-2">
+                            <Knob isNovel={true} value={config.param9} onChange={(v) => handleChange('param9', v)} label={config.param9Label} color="#ef4444" size={48} />
+                            <Knob isNovel={true} value={config.param10} onChange={(v) => handleChange('param10', v)} label={config.param10Label} color="#ef4444" size={48} />
+                            <Knob isNovel={true} value={config.param11} onChange={(v) => handleChange('param11', v)} label={config.param11Label} color="#ef4444" size={48} />
+                            <Knob isNovel={true} value={config.param12} onChange={(v) => handleChange('param12', v)} label={config.param12Label} color="#ef4444" size={48} />
                         </div>
                     </div>
                 </div>

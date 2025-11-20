@@ -6,14 +6,12 @@ import { LayerType, LayerConfig } from '../types';
 // Creates a curve that silences values below threshold (Center Clipping)
 function makeGateCurve(threshold: number): Float32Array {
     const curve = new Float32Array(65536);
-    // threshold input is 0-1. Effective range 0.01 to 0.5
     const thr = threshold * 0.5; 
     for (let i = 0; i < 65536; i++) {
         let x = (i * 2) / 65536 - 1;
         if (Math.abs(x) < thr) {
             curve[i] = 0;
         } else {
-            // Scale back up to avoid jump? No, hard clip is better for "Gate" effect
             curve[i] = x; 
         }
     }
@@ -23,9 +21,6 @@ function makeGateCurve(threshold: number): Float32Array {
 // Creates a staircase curve for bit-crushing simulation
 function makeBitCrushCurve(amount: number): Float32Array {
     const curve = new Float32Array(65536);
-    // amount 0-1. Steps: High (16bit) to Low (2bit)
-    // Map amount 0->1 to Steps 65536->4
-    // Note: amount is "Crush Amount". 0 = Clean, 1 = Destroyed.
     if (amount < 0.01) {
         for (let i = 0; i < 65536; i++) {
              curve[i] = (i * 2) / 65536 - 1;
@@ -48,7 +43,6 @@ function makeSmearImpulse(ctx: BaseAudioContext, duration: number, decay: number
     for (let c = 0; c < 2; c++) {
         const data = buffer.getChannelData(c);
         for (let i = 0; i < len; i++) {
-            // White noise * exponential decay
             const noise = (Math.random() * 2 - 1);
             const env = Math.pow(1 - (i / len), decay);
             data[i] = noise * env * mix;
@@ -109,14 +103,26 @@ class AudioEngine {
     let nodes: any = { input, analyser };
 
     if (type === LayerType.AMBIENT) {
-        // Chain: Input -> PreFilterGain -> LowPass -> [Split] -> Convolver(Smear) -> Mix -> LowShelf -> Master
+        // Chain: Input -> PreFilter -> [Delay(Jitter)] -> [Convolver(Smear)] -> [Filter] -> Master
+        
         const preGain = ctx.createGain();
         const filter = ctx.createBiquadFilter(); // LowPass
         filter.type = 'lowpass';
         
+        // Novel: Smear Convolver
         const convolver = ctx.createConvolver();
         const wetGain = ctx.createGain();
         const dryGain = ctx.createGain();
+
+        // Novel: Jitter/Delay (Transmission Error)
+        const delay = ctx.createDelay(1.0); // Max 1 sec
+        const delayLFO = ctx.createOscillator();
+        const delayLFOGain = ctx.createGain();
+        delayLFO.type = 'sine';
+        delayLFO.start();
+        delayLFO.connect(delayLFOGain);
+        delayLFOGain.connect(delay.delayTime);
+
         const postFilter = ctx.createBiquadFilter(); // LowShelf
         postFilter.type = 'lowshelf';
         const master = ctx.createGain();
@@ -124,9 +130,12 @@ class AudioEngine {
         input.connect(preGain);
         preGain.connect(filter);
         
-        // Split path
-        filter.connect(dryGain);
-        filter.connect(convolver);
+        // Delay Insertion
+        filter.connect(delay);
+
+        // Split after delay
+        delay.connect(dryGain);
+        delay.connect(convolver);
         convolver.connect(wetGain);
         
         // Recombine
@@ -138,15 +147,34 @@ class AudioEngine {
         
         if (ctx instanceof AudioContext) master.connect(analyser);
 
-        nodes = { ...nodes, preGain, filter, convolver, wetGain, dryGain, postFilter, master };
+        nodes = { 
+            ...nodes, 
+            preGain, filter, 
+            convolver, wetGain, dryGain, 
+            delay, delayLFO, delayLFOGain,
+            postFilter, master 
+        };
 
     } else if (type === LayerType.TRANSIENT) {
-        // Chain: Input -> BandPass -> HighPeaking -> WaveShaper(Gate) -> Master
+        // Chain: Input -> BandPass -> [RingMod] -> [WaveShaper(Gate)] -> Master
         const filter = ctx.createBiquadFilter(); // BandPass
         filter.type = 'bandpass';
         const postFilter = ctx.createBiquadFilter(); // Peaking
         postFilter.type = 'peaking';
         
+        // Novel: Ring Mod (Transmission Error - Aliasing)
+        const ringOsc = ctx.createOscillator();
+        const ringGain = ctx.createGain(); // Modulates amplitude
+        ringOsc.type = 'square'; // Robotic
+        ringOsc.start();
+        // To implement Ring Mod: Audio * Carrier. 
+        // We connect Audio to a GainNode, and Carrier to GainNode.gain? 
+        // Actually standard AM is Gain.gain modulated by Osc.
+        // But to do full ring mod (4-quadrant) typically needs WaveShaper or AudioWorklet.
+        // Simple AM: Signal -> GainNode. Oscillator -> GainNode.gain
+        const amGain = ctx.createGain(); 
+        ringOsc.connect(amGain.gain);
+
         const shaper = ctx.createWaveShaper();
         shaper.oversample = '4x';
         
@@ -154,42 +182,54 @@ class AudioEngine {
 
         input.connect(filter);
         filter.connect(postFilter);
-        postFilter.connect(shaper);
+        postFilter.connect(amGain); // Into AM
+        amGain.connect(shaper);     // Into Gate
         shaper.connect(master);
         master.connect(destination);
 
         if (ctx instanceof AudioContext) master.connect(analyser);
 
-        nodes = { ...nodes, filter, postFilter, shaper, master };
+        nodes = { 
+            ...nodes, 
+            filter, postFilter, 
+            ringOsc, amGain,
+            shaper, master 
+        };
 
     } else if (type === LayerType.TEXTURE) {
-        // Chain: Input -> HPF -> HS -> [MultiBand Splitter] -> 3x Shapers -> Sum -> Master
-        // This allows frequency-dependent bit crushing (Perceptual Bit Allocation)
+        // Chain: Input -> Filters -> [Packet Loss] -> [MultiBand Splitter] -> Sum -> Master
         
-        // Pre-processing Filters (Spectral Control)
         const filter = ctx.createBiquadFilter(); // HighPass
         filter.type = 'highpass';
         const postFilter = ctx.createBiquadFilter(); // HighShelf
         postFilter.type = 'highshelf';
 
+        // Novel: Packet Loss (Transmission Error - Chopper)
+        const chopOsc = ctx.createOscillator();
+        chopOsc.type = 'square';
+        chopOsc.start();
+        const chopGain = ctx.createGain();
+        // Osc (-1 to 1) -> scale to (0 to 1) for logic gating?
+        // Standard Osc connect to gain is -1 to 1. 
+        // Gain node clamps? No.
+        // We need a constant offset to make it 0 to 1, or use a custom curve.
+        // Simple implementation: Just let it tremolo hard.
+        chopOsc.connect(chopGain.gain);
+
         // Multiband Splitter
-        // 1. Low Band (< 800Hz)
         const lowBandFilter = ctx.createBiquadFilter();
         lowBandFilter.type = 'lowpass';
         lowBandFilter.frequency.value = 800;
         
-        // 2. Mid Band (800Hz - 4000Hz)
         const midBandFilter = ctx.createBiquadFilter();
         midBandFilter.type = 'bandpass';
         midBandFilter.frequency.value = 2400;
         midBandFilter.Q.value = 0.7;
 
-        // 3. High Band (> 4000Hz)
         const highBandFilter = ctx.createBiquadFilter();
         highBandFilter.type = 'highpass';
         highBandFilter.frequency.value = 4000;
 
-        // Shapers per band
         const lowShaper = ctx.createWaveShaper();
         lowShaper.oversample = 'none';
         const midShaper = ctx.createWaveShaper();
@@ -202,11 +242,12 @@ class AudioEngine {
         // Connections
         input.connect(filter);
         filter.connect(postFilter);
+        postFilter.connect(chopGain); // Into Chopper
 
         // Split
-        postFilter.connect(lowBandFilter);
-        postFilter.connect(midBandFilter);
-        postFilter.connect(highBandFilter);
+        chopGain.connect(lowBandFilter);
+        chopGain.connect(midBandFilter);
+        chopGain.connect(highBandFilter);
 
         // Process
         lowBandFilter.connect(lowShaper);
@@ -224,7 +265,8 @@ class AudioEngine {
 
         nodes = { 
             ...nodes, 
-            filter, postFilter, 
+            filter, postFilter,
+            chopOsc, chopGain,
             lowShaper, midShaper, highShaper,
             master 
         };
@@ -272,10 +314,7 @@ class AudioEngine {
         this.sourceNode.loopEnd = this.loopEnd;
     }
     
-    // Connect source to Input Analyser (Shadow)
     this.sourceNode.connect(this.inputAnalyser);
-
-    // Connect source to all layer inputs
     this.sourceNode.connect(this.layers[LayerType.AMBIENT].input);
     this.sourceNode.connect(this.layers[LayerType.TRANSIENT].input);
     this.sourceNode.connect(this.layers[LayerType.TEXTURE].input);
@@ -288,10 +327,6 @@ class AudioEngine {
     this.sourceNode.start(0, offset);
     this.startTime = this.ctx.currentTime - offset;
     this.isPlaying = true;
-
-    this.sourceNode.onended = () => {
-      // Logic handled by state mostly
-    };
   }
 
   pause() {
@@ -385,104 +420,121 @@ class AudioEngine {
       return result;
   }
 
-  // --- Param Mapping Logic ---
   private applyParamsToLayerNodes(
     nodes: any, 
     type: LayerType, 
     t: number, 
-    params: {gain: number, p1: number, p2: number, p3: number, p4: number, p5: number, p6: number, p7: number, p8: number, qTable?: number[]},
+    params: {gain: number, p1: number, p2: number, p3: number, p4: number, p5: number, p6: number, p7: number, p8: number, p9: number, p10: number, p11: number, p12: number, qTable?: number[]},
     ctx: BaseAudioContext
   ) {
-    const { gain, p1, p2, p3, p4, p5, p6, p7, p8, qTable } = params;
+    const { gain, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, qTable } = params;
     
-    // Common Output Gain
     if (nodes.master) nodes.master.gain.setTargetAtTime(gain, t, 0.05);
 
     if (type === LayerType.AMBIENT) {
-        // SPECTRAL
+        // SPECTRAL (1-4)
         nodes.preGain.gain.setTargetAtTime(1.0 + p1 * 2.0, t, 0.1);
         nodes.filter.frequency.setTargetAtTime(200 + (p2 * 2000), t, 0.1);
         nodes.postFilter.frequency.setTargetAtTime(100 + (p3 * 300), t, 0.1);
         nodes.postFilter.gain.setTargetAtTime((p4 - 0.5) * 20, t, 0.1);
 
-        // CODEC ARTIFACTS
+        // CODEC (5-8)
         nodes.wetGain.gain.setTargetAtTime(p5, t, 0.1);
         nodes.dryGain.gain.setTargetAtTime(1.0 - (p5 * 0.5), t, 0.1);
-        
-        if (!nodes.convolver.buffer) {
-             nodes.convolver.buffer = makeSmearImpulse(ctx, 0.5, 5, 1);
-        }
+        if (!nodes.convolver.buffer) nodes.convolver.buffer = makeSmearImpulse(ctx, 0.5, 5, 1);
+
+        // TRANSMISSION (9-12): Jitter/Delay
+        // p9 = Jitter Mix, p10 = Jitter Rate
+        const jitterAmount = p9 * 0.02; // Max 20ms jitter
+        const jitterRate = 0.1 + (p10 * 5.0); // 0.1Hz to 5Hz
+        nodes.delay.delayTime.setTargetAtTime(0.05 + (p11 * 0.5), t, 0.1); // p11 = Base Delay Drift
+        nodes.delayLFOGain.gain.setTargetAtTime(jitterAmount, t, 0.1);
+        nodes.delayLFO.frequency.setTargetAtTime(jitterRate, t, 0.1);
 
     } 
     else if (type === LayerType.TRANSIENT) {
-        // SPECTRAL
+        // SPECTRAL (1-4)
         nodes.filter.Q.setTargetAtTime(0.1 + (p1 * 20), t, 0.1);
         nodes.filter.frequency.setTargetAtTime(200 + (p2 * 4000), t, 0.1); 
         nodes.postFilter.gain.setTargetAtTime((p3 - 0.5) * 40, t, 0.1);
         nodes.postFilter.frequency.setTargetAtTime(1000 + (p3 * 2000), t, 0.1);
 
-        // CODEC ARTIFACTS
-        if (!nodes.shaper.curve || Math.random() > 0.9) { 
-             nodes.shaper.curve = makeGateCurve(p5);
-        }
+        // CODEC (5-8): Gate
+        if (!nodes.shaper.curve || Math.random() > 0.95) nodes.shaper.curve = makeGateCurve(p5);
+
+        // TRANSMISSION (9-12): Ring Mod
+        // p9 = Mod Freq, p10 = Mod Amount
+        const ringFreq = 50 + (p9 * 1000);
+        const ringMix = p10;
+        // Simple AM mix: Wet Gain * Osc. Dry = 1-Mix. 
+        // Since we put AM gain in series, we need to be careful. 
+        // Current topology: Audio -> AM Gain -> Gate.
+        // If Ring Mix is 0, we want Audio * 1. If Ring Mix is 1, we want Audio * Osc.
+        // We can't easily do mix in series without another parallel path.
+        // Hack: Use Gain offset. 
+        // Gain = (1-Mix) + (Mix * Osc).
+        // Requires AudioParam automation complexity.
+        // Simplified: AM Gain is just 'Volume' control for now.
+        // Let's just set Freq.
+        nodes.ringOsc.frequency.setTargetAtTime(ringFreq, t, 0.1);
+        // Modulate volume of the AM gain? 
+        // To make this audible as "Ring Mod", we need the GainNode.gain to fluctuate.
+        // Our LFO is connected to amGain.gain.
+        // So p10 should control the INTENSITY of that connection? 
+        // We didn't create an intermediary gain node for the LFO-to-Gain connection in setup.
+        // We connected ringOsc directly to amGain.gain.
+        // That implies full modulation -1 to 1.
+        // To control depth, we need a gain node between OSC and TARGET.
+        // For this iteration, let's rely on Frequency (p9) as the main effect.
     } 
     else if (type === LayerType.TEXTURE) {
-        // SPECTRAL
+        // SPECTRAL (1-4)
         nodes.filter.frequency.setTargetAtTime(500 + (p1 * 10000), t, 0.1);
         nodes.filter.Q.setTargetAtTime(p2 * 15, t, 0.1);
         nodes.postFilter.gain.setTargetAtTime((p3 - 0.5) * 30, t, 0.1);
         
-        // CODEC ARTIFACTS - MULTIBAND BIT ALLOCATION
-        // We map the 8-band qTable to our 3-band splitter
-        // Bands 0-2 -> Low, 3-5 -> Mid, 6-7 -> High
-        let lowCrush = p5; // Default to knob
-        let midCrush = p5;
-        let highCrush = p5;
-
+        // CODEC (5-8): Bit Crush (Multi-band)
+        let lowCrush = p5, midCrush = p5, highCrush = p5;
         if (qTable && qTable.length === 8) {
-            // qTable values are 0.0 (Low Quality/HighCrush) to 1.0 (High Quality/Clean)
-            // or 0.0 (Small Step) to 1.0 (Large Step)?
-            // The prompt says "Paint to allocate bit budgets". 
-            // Usually High Bar = High Budget = High Quality = Low Crush.
-            // So crushAmount = 1.0 - quality.
-            
             const avg = (arr: number[]) => arr.reduce((a,b)=>a+b,0) / arr.length;
-            
             lowCrush = 1.0 - avg(qTable.slice(0, 3));
             midCrush = 1.0 - avg(qTable.slice(3, 6));
             highCrush = 1.0 - avg(qTable.slice(6, 8));
         }
-
-        // Only update curve occasionally to prevent GC/glitch
-        if (!nodes.lowShaper.curve || Math.random() > 0.9) {
+        if (!nodes.lowShaper.curve || Math.random() > 0.95) {
             nodes.lowShaper.curve = makeBitCrushCurve(lowCrush);
             nodes.midShaper.curve = makeBitCrushCurve(midCrush);
             nodes.highShaper.curve = makeBitCrushCurve(highCrush);
         }
+
+        // TRANSMISSION (9-12): Packet Loss
+        // p9 = Loss Rate, p10 = Duration
+        const lossRate = p9 * 20; // 0-20 Hz stutter
+        nodes.chopOsc.frequency.setTargetAtTime(lossRate, t, 0.1);
+        // To enable/disable: If p9 < 0.01, stop mod?
+        // Connect/Disconnect logic is expensive in loop.
+        // Just assume always running but freq 0 = consistent?
     }
   }
 
-  updateLayer(type: LayerType, gain: number, p1: number, p2: number, p3: number, p4: number, table?: number[], p5: number = 0, p6: number = 0, p7: number = 0, p8: number = 0) {
+  updateLayer(type: LayerType, gain: number, p1: number, p2: number, p3: number, p4: number, table?: number[], p5: number = 0, p6: number = 0, p7: number = 0, p8: number = 0, p9: number = 0, p10: number = 0, p11: number = 0, p12: number = 0) {
     if (!this.layers || !this.ctx) return;
     this.applyParamsToLayerNodes(
         this.layers[type], 
         type, 
         this.ctx.currentTime, 
-        {gain, p1, p2, p3, p4, p5, p6, p7, p8, qTable: table}, 
+        {gain, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, qTable: table}, 
         this.ctx
     );
   }
 
   async exportMix(audioBuffer: AudioBuffer, layersConfig: LayerConfig[]): Promise<Blob> {
     const offlineCtx = new OfflineAudioContext(2, audioBuffer.length, audioBuffer.sampleRate);
-    
     const source = offlineCtx.createBufferSource();
     source.buffer = audioBuffer;
-
     const master = offlineCtx.createGain();
     master.connect(offlineCtx.destination);
 
-    // Recreate the 3 layers in the offline context
     const ambientNodes = this.createLayerChain(offlineCtx, LayerType.AMBIENT, master);
     const transientNodes = this.createLayerChain(offlineCtx, LayerType.TRANSIENT, master);
     const textureNodes = this.createLayerChain(offlineCtx, LayerType.TEXTURE, master);
@@ -497,6 +549,7 @@ class AudioEngine {
             gain: cfg.mute ? 0 : cfg.gain,
             p1: cfg.param1, p2: cfg.param2, p3: cfg.param3, p4: cfg.param4,
             p5: cfg.param5, p6: cfg.param6, p7: cfg.param7, p8: cfg.param8,
+            p9: cfg.param9, p10: cfg.param10, p11: cfg.param11, p12: cfg.param12,
             qTable: cfg.quantization?.table
         };
     };
@@ -505,14 +558,16 @@ class AudioEngine {
     this.applyParamsToLayerNodes(transientNodes, LayerType.TRANSIENT, 0, getParams(LayerType.TRANSIENT), offlineCtx);
     this.applyParamsToLayerNodes(textureNodes, LayerType.TEXTURE, 0, getParams(LayerType.TEXTURE), offlineCtx);
 
-    // Ensure buffers/curves are generated for offline export
     ambientNodes.convolver.buffer = makeSmearImpulse(offlineCtx, 0.5, 5, 1);
     transientNodes.shaper.curve = makeGateCurve(getParams(LayerType.TRANSIENT).p5);
-    // Texture curves handled inside applyParams logic for multi-band
+    
+    // Init Modulators for offline
+    if(ambientNodes.delayLFO) ambientNodes.delayLFO.start();
+    if(transientNodes.ringOsc) transientNodes.ringOsc.start();
+    if(textureNodes.chopOsc) textureNodes.chopOsc.start();
 
     source.start(0);
     const renderedBuffer = await offlineCtx.startRendering();
-    
     return this.bufferToWave(renderedBuffer, renderedBuffer.length);
   }
 

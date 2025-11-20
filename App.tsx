@@ -15,16 +15,21 @@ const INITIAL_LAYERS: LayerConfig[] = [
     mute: false,
     solo: false,
     gain: 1.0,
-    // Spectral
+    // Spectral (1-4)
     param1: 0.0, param1Label: 'DRIVE',
     param2: 0.5, param2Label: 'MASK FREQ',
     param3: 0.5, param3Label: 'WARM FREQ',
     param4: 0.8, param4Label: 'WARM GAIN',
-    // Codec
+    // Codec (5-8)
     param5: 0.0, param5Label: 'SMEAR',
     param6: 0.3, param6Label: 'DECAY',
     param7: 0.0, param7Label: 'PRE-DLY',
-    param8: 0.0, param8Label: 'SPREAD'
+    param8: 0.0, param8Label: 'SPREAD',
+    // Transmission (9-12)
+    param9: 0.0, param9Label: 'JITTER MIX',
+    param10: 0.2, param10Label: 'RATE',
+    param11: 0.1, param11Label: 'DRIFT',
+    param12: 0.0, param12Label: 'ROT'
   },
   {
     id: LayerType.TRANSIENT,
@@ -34,16 +39,21 @@ const INITIAL_LAYERS: LayerConfig[] = [
     mute: false,
     solo: false,
     gain: 1.0,
-    // Spectral
+    // Spectral (1-4)
     param1: 0.5, param1Label: 'SHARP (Q)',
     param2: 0.2, param2Label: 'CTR FREQ',
     param3: 0.7, param3Label: 'PRESENCE',
     param4: 0.0, param4Label: 'PRES FREQ',
-    // Codec
+    // Codec (5-8)
     param5: 0.0, param5Label: 'GATE THR',
     param6: 0.0, param6Label: 'KNEE',
     param7: 0.0, param7Label: 'HOLD',
-    param8: 0.0, param8Label: 'RELEASE'
+    param8: 0.0, param8Label: 'RELEASE',
+    // Transmission (9-12)
+    param9: 0.5, param9Label: 'RING FREQ',
+    param10: 0.0, param10Label: 'RING MIX',
+    param11: 0.0, param11Label: 'DIFFUSE',
+    param12: 0.0, param12Label: 'SHIFT'
   },
   {
     id: LayerType.TEXTURE,
@@ -53,19 +63,24 @@ const INITIAL_LAYERS: LayerConfig[] = [
     mute: false,
     solo: false,
     gain: 1.0,
-    // Spectral
+    // Spectral (1-4)
     param1: 0.2, param1Label: 'CUTOFF',
     param2: 0.0, param2Label: 'RES',
     param3: 0.5, param3Label: 'GRIT',
     param4: 0.0, param4Label: 'AIR',
-    // Codec
+    // Codec (5-8)
     param5: 0.0, param5Label: 'BIT CRUSH',
     param6: 0.0, param6Label: 'DITHER',
     param7: 0.0, param7Label: 'DECIMATE',
     param8: 0.0, param8Label: 'NOISE',
+    // Transmission (9-12)
+    param9: 0.0, param9Label: 'PACKET LOSS',
+    param10: 0.1, param10Label: 'LOSS RATE',
+    param11: 0.0, param11Label: 'ALIASING',
+    param12: 0.0, param12Label: 'FOLD',
     quantization: {
         table: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
-        preset: 'FLAT'
+        preset: 'CUSTOM'
     }
   }
 ];
@@ -122,7 +137,11 @@ export default function App() {
       updatedLayer.param5,
       updatedLayer.param6,
       updatedLayer.param7,
-      updatedLayer.param8
+      updatedLayer.param8,
+      updatedLayer.param9,
+      updatedLayer.param10,
+      updatedLayer.param11,
+      updatedLayer.param12
     );
   };
 

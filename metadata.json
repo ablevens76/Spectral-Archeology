@@ -1,7 +1,7 @@
 {
   "name": "Spectral Archeology",
-  "description": "A 3-Layer Audio Decomposition Engine allowing forensic manipulation of Ambient, Transient, and Texture layers using codec-derived mathematics.",
-  "requestFramePermissions": [
-    "microphone"
-  ]
+  "version": "2.0.0",
+  "description": "100% offline Web Audio Spectral Forensics, Tape/Vinyl Archaeology & STFT Resynthesis Lab built with pure TypeScript DSP.",
+  "permissions": [],
+  "offlineCapable": true
 }
